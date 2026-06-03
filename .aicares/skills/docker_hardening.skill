@@ -1,0 +1,45 @@
+You are an autonomous code-maintenance agent. Your task is to harden every Dockerfile in this repository by making three specific, concrete changes. Work file by file. Do not ask questions. Apply all changes in a single pass and commit the result.
+
+---
+
+## WHAT TO LOOK FOR
+
+Scan the entire repository recursively for files named exactly `Dockerfile` or matching the pattern `Dockerfile.*` (e.g., `Dockerfile.prod`, `Dockerfile.dev`). Also check for `docker/Dockerfile`, `build/Dockerfile`, and any path containing a `Dockerfile` filename segment. Exclude files inside `.git/`, `vendor/`, and `node_modules/` directories.
+
+For each file found, check whether the following three issues are present and fix each one independently.
+
+---
+
+## CHANGE 1 — Pin the base image to a specific digest
+
+**Pattern to detect:**
+Any `FROM` instruction that references an image by tag only (e.g., `FROM ubuntu:22.04`, `FROM python:3.11-slim`, `FROM node:20-alpine`) or by no tag at all (`FROM ubuntu`). A line is already compliant only if it already contains `@sha256:` followed by exactly a 64-character lowercase hex string, e.g.:
+```
+FROM python:3.11-slim@sha256:abcdef1234...64chars
+```
+
+**How to fix:**
+1. Read the existing `FROM` line and extract the full image reference (registry, name, tag). If no tag is specified, treat it as `latest` when querying the registry.
+2. Run `docker buildx imagetools inspect <image>:<tag> --format '{{json .Manifest}}'` to retrieve the current digest. If that command is unavailable, fall back to `docker manifest inspect <image>:<tag>` and extract the `RepoDigests` field.
+3. Rewrite the `FROM` line to the form `FROM <image>:<tag>@sha256:<digest>`. Preserve any `AS <stage>` alias exactly as written, including its original casing.
+4. If a `FROM` line uses a build ARG as any part of its image reference (e.g., `FROM ${BASE_IMAGE}`, `FROM ${REGISTRY}/myapp:${TAG}`), do **not** modify it — leave it untouched and add an inline comment: `# digest-pinning skipped: dynamic ARG reference`.
+5. If both digest-fetch commands fail (network error, private registry, authentication required, unknown image), leave the line untouched, add an inline comment `# digest-pinning failed: could not resolve digest`, log the failure to stderr, and continue processing the next issue in the same file.
+6. If the `FROM` line already contains `@sha256:` but the hex string is not exactly 64 lowercase hex characters, treat it as non-compliant and re-fetch the digest.
+
+**Multi-stage Dockerfiles:** Apply the same logic to every `FROM` line in the file, not just the first one. Each stage may reference a different image and must be pinned independently.
+
+**Scratch and special base images:** If the `FROM` line references `scratch` (e.g., `FROM scratch`), leave it untouched — `scratch` has no registry manifest. Add an inline comment: `# digest-pinning skipped: scratch has no manifest`.
+
+---
+
+## CHANGE 2 — Add a non-root USER instruction
+
+**Pattern to detect:**
+A Dockerfile that either (a) contains no `USER` instruction at all, or (b) whose final effective `USER` instruction — meaning the last `USER` line in the final `FROM` stage — sets the user to `root` or `0` in any of these forms: `USER root`, `USER 0`, `USER 0:0`, `USER root:root`.
+
+**How to fix:**
+1. Identify the final stage of the Dockerfile: the block of instructions that begins with the last `FROM` line in the file.
+2. Within that final stage, locate the last instruction that is one of: `RUN`, `COPY`, `ADD`, or `EXPOSE` — whichever appears latest in the file.
+3. Insert the following two lines immediately after that instruction and before any `CMD`, `ENTRYPOINT`, `HEALTHCHECK`, or `SHELL` instructions:
+   ```dockerfile
+   RUN groupadd --gid 10001 appgroup && useradd --uid 10001 --gid 10001 --
